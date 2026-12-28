@@ -1,5 +1,8 @@
 import logging
+import sys
+from functools import partial
 from pathlib import Path
+from typing import Callable
 
 from ghostcompanion.configs.logging_config import configure_logging
 from ghostcompanion.configs.settings import Settings
@@ -20,6 +23,7 @@ from ghostcompanion.core.usecase.import_interactive_brokers_transactions import 
 from ghostcompanion.core.usecase.import_tastytrade_transactions import (
     ImportTastytradeTransactions,
 )
+from ghostcompanion.importer_runner import run_importers
 from ghostcompanion.infra.binance.binance_api import BinanceApi
 from ghostcompanion.infra.blockchain.mempool_space_api import MempoolSpaceApi
 from ghostcompanion.infra.coinbase.coinbase_api import CoinbaseApi
@@ -74,13 +78,81 @@ def _should_run_interactive_brokers_importer() -> bool:
     return False
 
 
+def _import_crypto(
+    ghostfolio: GhostfolioAdapter,
+    config_repository: ConfigRepository,
+    market_prices: MarketPriceAdapter,
+    coinbase_provider: CoinbaseProvider | None,
+    binance_provider: BinanceProvider | None,
+) -> None:
+    evm_wallet_provider = None
+    if Settings.Evm.ALCHEMY_API_KEY:
+        alchemy_api = AlchemyApi()
+        evm_wallet_provider = EvmWalletProvider(
+            alchemy_api, market_prices, AaveApi(alchemy_api)
+        )
+    import_crypto_transactions = ImportCryptoTransactions(
+        BlockchainProvider(MempoolSpaceApi(), market_prices),
+        coinbase_provider,
+        config_repository,
+        ghostfolio,
+        evm_wallet_provider,
+        binance_provider,
+    )
+
+    export_portfolio = ExportPortfolio(ghostfolio)
+    for portfolio in import_crypto_transactions.execute():
+        export_portfolio.execute(portfolio)
+
+
+def _import_cash_balance(
+    ghostfolio: GhostfolioAdapter,
+    provider: CoinbaseProvider | BinanceProvider,
+) -> None:
+    logger.info(f"Starting {provider.ACCOUNT_NAME} cash balance import")
+    ImportCashBalance(provider, ghostfolio).execute(provider.ACCOUNT_NAME)
+    logger.info(f"{provider.ACCOUNT_NAME} cash balance import complete")
+
+
+def _import_tastytrade(
+    ghostfolio: GhostfolioAdapter, config_repository: ConfigRepository
+) -> None:
+    tastytrade_provider = TastytradeProvider(TastytradeAdapter(TastytradeApi()))
+    import_tastytrade_transactions = ImportTastytradeTransactions(
+        DividendsProviderAdapter(YahooFinanceApi()),
+        ghostfolio,
+        config_repository,
+        tastytrade_provider,
+    )
+    ExportPortfolio(ghostfolio).execute(import_tastytrade_transactions.execute())
+
+    logger.info("Starting Tastytrade cash balance import")
+    ImportCashBalance(tastytrade_provider, ghostfolio).execute("Tastytrade")
+    logger.info("Tastytrade cash balance import complete")
+
+
+def _import_interactive_brokers(
+    ghostfolio: GhostfolioAdapter, config_repository: ConfigRepository
+) -> None:
+    interactive_brokers = InteractiveBrokersProvider(InteractiveBrokersApi())
+    import_interactive_brokers_transactions = ImportInteractiveBrokersTransactions(
+        interactive_brokers, ghostfolio, config_repository
+    )
+    ExportPortfolio(ghostfolio).execute(
+        import_interactive_brokers_transactions.execute()
+    )
+
+    logger.info("Starting Interactive Brokers cash balance import")
+    ImportCashBalance(interactive_brokers, ghostfolio).execute("Interactive Brokers")
+    logger.info("Interactive Brokers cash balance import complete")
+
+
 if __name__ == "__main__":
     configure_logging(Settings.LOG_LEVEL)
     logger.info("Starting Ghostcompanion")
 
     ghostfolio = GhostfolioAdapter(GhostfolioApi())
     config_repository = ConfigRepository(Path(Settings.CONFIG_PATH))
-    export_portfolio = ExportPortfolio(ghostfolio)
 
     market_prices = MarketPriceAdapter(YahooFinanceApi(), DefiLlamaApi())
     coinbase_provider = (
@@ -104,72 +176,40 @@ if __name__ == "__main__":
             " BINANCE_API_KEY and BINANCE_SECRET"
         )
 
+    importers: dict[str, Callable[[], None]] = {}
     if coinbase_provider or binance_provider or config_repository.get_wallets():
-        evm_wallet_provider = None
-        if Settings.Evm.ALCHEMY_API_KEY:
-            alchemy_api = AlchemyApi()
-            evm_wallet_provider = EvmWalletProvider(
-                alchemy_api, market_prices, AaveApi(alchemy_api)
-            )
-        import_crypto_transactions = ImportCryptoTransactions(
-            BlockchainProvider(MempoolSpaceApi(), market_prices),
-            coinbase_provider,
-            config_repository,
+        importers["Crypto"] = partial(
+            _import_crypto,
             ghostfolio,
-            evm_wallet_provider,
+            config_repository,
+            market_prices,
+            coinbase_provider,
             binance_provider,
         )
 
-        for portfolio in import_crypto_transactions.execute():
-            export_portfolio.execute(portfolio)
-
     if coinbase_provider:
-        # Import cash balances from Coinbase
-        logger.info("Starting Coinbase cash balance import")
-        import_coinbase_cash = ImportCashBalance(coinbase_provider, ghostfolio)
-        import_coinbase_cash.execute(CoinbaseProvider.ACCOUNT_NAME)
-        logger.info("Coinbase cash balance import complete")
+        importers["Coinbase cash balance"] = partial(
+            _import_cash_balance, ghostfolio, coinbase_provider
+        )
 
     if binance_provider:
-        logger.info("Starting Binance cash balance import")
-        import_binance_cash = ImportCashBalance(binance_provider, ghostfolio)
-        import_binance_cash.execute(BinanceProvider.ACCOUNT_NAME)
-        logger.info("Binance cash balance import complete")
+        importers["Binance cash balance"] = partial(
+            _import_cash_balance, ghostfolio, binance_provider
+        )
 
     if _should_run_tastytrade_importer():
-        tastytrade_api = TastytradeAdapter(TastytradeApi())
-        tastytrade_provider = TastytradeProvider(tastytrade_api)
-        dividends_provider = DividendsProviderAdapter(YahooFinanceApi())
-        import_tastytrade_transactions = ImportTastytradeTransactions(
-            dividends_provider,
-            ghostfolio,
-            config_repository,
-            tastytrade_provider,
+        importers["Tastytrade"] = partial(
+            _import_tastytrade, ghostfolio, config_repository
         )
-
-        portfolio = import_tastytrade_transactions.execute()
-        export_portfolio.execute(portfolio)
-
-        # Import cash balances from Tastytrade
-        logger.info("Starting cash balance import")
-        import_cash_balances = ImportCashBalance(tastytrade_provider, ghostfolio)
-        import_cash_balances.execute("Tastytrade")
-        logger.info("Cash balance import complete")
 
     if _should_run_interactive_brokers_importer():
-        interactive_brokers = InteractiveBrokersProvider(InteractiveBrokersApi())
-        dividends_provider = DividendsProviderAdapter(YahooFinanceApi())
-        import_interactive_brokers_transactions = ImportInteractiveBrokersTransactions(
-            interactive_brokers, ghostfolio, config_repository
+        importers["Interactive Brokers"] = partial(
+            _import_interactive_brokers, ghostfolio, config_repository
         )
 
-        portfolio = import_interactive_brokers_transactions.execute()
-        export_portfolio.execute(portfolio)
-
-        # Import cash balances from Interactive Brokers
-        logger.info("Starting Interactive Brokers cash balance import")
-        import_ibkr_cash = ImportCashBalance(interactive_brokers, ghostfolio)
-        import_ibkr_cash.execute("Interactive Brokers")
-        logger.info("Interactive Brokers cash balance import complete")
+    failed = run_importers(importers)
+    if failed:
+        logger.error(f"Finished with failed imports: {', '.join(failed)}")
+        sys.exit(1)
 
     logger.info("Done!")
