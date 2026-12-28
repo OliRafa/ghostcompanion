@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.4.2](https://github.com/OliRafa/ghostcompanion/compare/v3.4.1...v3.4.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* keep importing other brokers when one fails ([55e6815](https://github.com/OliRafa/ghostcompanion/commit/55e6815dab2d296cac29cb5d2655ced6f61726b9))
+
 ## [3.4.1](https://github.com/OliRafa/ghostcompanion/compare/v3.4.0...v3.4.1) (2026-11-03)
 
 
